@@ -189,3 +189,108 @@ initializeDatabase()
     console.error("Database initialization failed:", error);
     process.exit(1);
   });
+
+app.get("/admin", (req, res) => {
+  res.type("html").send(`
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SASKE Admin Panel</title>
+<style>
+body{background:#080d18;color:white;font-family:Arial;padding:20px}
+.box{max-width:600px;margin:auto;background:#111c30;padding:20px;border-radius:15px}
+h1{color:#00d9ff}
+input,button{padding:12px;margin:6px 0;border:0;border-radius:7px}
+input{width:95%;background:#26344b;color:white}
+button{background:#00bfe8;color:#001018;font-weight:bold;cursor:pointer}
+.item{background:#1b2940;padding:13px;margin:12px 0;border-radius:9px;overflow-wrap:anywhere}
+.reject{background:#ff5353;color:white}
+</style>
+</head>
+<body>
+<div class="box">
+<h1>SASKE ADMIN</h1>
+<p>Approval Management Panel</p>
+
+<input id="token" type="password" placeholder="Admin Token">
+<button onclick="loadRequests()">Login / Refresh</button>
+<p id="message"></p>
+<div id="requests"></div>
+</div>
+
+<script>
+const tokenInput = document.getElementById("token");
+const requests = document.getElementById("requests");
+const message = document.getElementById("message");
+
+async function api(path, options={}) {
+  return fetch(path, {
+    ...options,
+    headers:{
+      "Content-Type":"application/json",
+      "Authorization":"Bearer "+tokenInput.value,
+      ...(options.headers || {})
+    }
+  });
+}
+
+async function loadRequests(){
+  message.textContent="Loading...";
+  try {
+    const r=await api("/admin/requests");
+    const data=await r.json();
+    if(!r.ok) throw new Error(data.message || "Login failed");
+
+    requests.replaceChildren();
+
+    data.requests.forEach(item=>{
+      const card=document.createElement("div");
+      card.className="item";
+
+      const info=document.createElement("p");
+      info.textContent="Device: "+item.device_id+
+        " | Status: "+item.status;
+      card.appendChild(info);
+
+      if(item.status==="pending"){
+        const approve=document.createElement("button");
+        approve.textContent="APPROVE";
+        approve.onclick=()=>changeStatus(item.device_id,"approve");
+
+        const reject=document.createElement("button");
+        reject.textContent="REJECT";
+        reject.className="reject";
+        reject.onclick=()=>changeStatus(item.device_id,"reject");
+
+        card.append(approve,reject);
+      }
+
+      requests.appendChild(card);
+    });
+
+    message.textContent="Requests loaded: "+data.requests.length;
+  } catch(e){
+    message.textContent=e.message;
+  }
+}
+
+async function changeStatus(deviceId, action){
+  try {
+    const r=await api("/admin/"+action,{
+      method:"POST",
+      body:JSON.stringify({deviceId})
+    });
+    const data=await r.json();
+    if(!r.ok) throw new Error(data.message || "Action failed");
+    message.textContent=deviceId+" "+action+"d successfully";
+    await loadRequests();
+  } catch(e){
+    message.textContent=e.message;
+  }
+}
+</script>
+</body>
+</html>
+  `);
+});
