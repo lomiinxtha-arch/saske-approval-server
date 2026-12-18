@@ -1,266 +1,308 @@
 
 import express from "express";
+import pg from "pg";
 
+const { Pool } = pg;
 const app = express();
+
 app.use(express.json({ limit: "10kb" }));
 
-const PORT = process.env.PORT || 3000;
-const ADMIN_TOKEN = process.env.ADMIN_TOKEN;
+if (!process.env.DATABASE_URL || !process.env.ADMIN_TOKEN) {
+    console.error("Missing DATABASE_URL or ADMIN_TOKEN");
+    process.exit(1);
+}
 
-const requests = new Map();
+const pool = new Pool({
+    connectionString: process.env.DATABASE_URL,
+    ssl: { rejectUnauthorized: false }
+});
 
 function adminOnly(req, res, next) {
-  if (
-    !ADMIN_TOKEN ||
-    req.headers.authorization !== `Bearer ${ADMIN_TOKEN}`
-  ) {
-    return res.status(401).json({
-      error: "Unauthorized"
-    });
-  }
-
-  next();
+    if (req.headers.authorization !== `Bearer ${process.env.ADMIN_TOKEN}`) {
+        return res.status(401).json({ error: "Unauthorized" });
+    }
+    next();
 }
 
-// Home and admin panel
+function validDeviceId(id) {
+    return typeof id === "string" &&
+        /^[a-zA-Z0-9_-]{1,100}$/.test(id);
+}
+
+// Admin panel
 app.get("/", (req, res) => {
-  res.send(`
-<!DOCTYPE html>
+    res.send(`<!DOCTYPE html>
 <html>
 <head>
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>SASKE xD Admin</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SASKE xD Approval</title>
 <style>
 body {
-  background:#080d18;
-  color:white;
-  font-family:Arial;
-  padding:20px;
+    background:#080d18;
+    color:white;
+    font-family:Arial,sans-serif;
+    padding:20px;
 }
-.container {
-  max-width:500px;
-  margin:auto;
-}
-h1 {
-  color:#00d9ff;
-  text-align:center;
+.box {
+    max-width:600px;
+    margin:auto;
+    background:#111c30;
+    padding:20px;
+    border-radius:15px;
 }
 input,button {
-  width:100%;
-  padding:14px;
-  margin:8px 0;
-  border:0;
-  border-radius:8px;
-  box-sizing:border-box;
-}
-input {
-  background:#172337;
-  color:white;
+    box-sizing:border-box;
+    width:100%;
+    padding:13px;
+    margin:8px 0;
+    border:0;
+    border-radius:8px;
 }
 button {
-  background:#00bde8;
-  color:#00111c;
-  font-weight:bold;
+    background:#00bfff;
+    color:#00111c;
+    font-weight:bold;
 }
-.card {
-  background:#142137;
-  padding:15px;
-  border-radius:12px;
-  margin:12px 0;
-  overflow-wrap:anywhere;
+.item {
+    background:#1b2940;
+    padding:12px;
+    margin-top:12px;
+    border-radius:8px;
+    overflow-wrap:anywhere;
 }
-.approve {background:#16a765;color:white}
-.reject {background:#d94355;color:white}
+.approve {background:#16a34a;color:white}
+.reject {background:#dc2626;color:white}
 </style>
 </head>
 <body>
-<div class="container">
-<h1>SASKE xD</h1>
-<p style="text-align:center">ADMIN CONTROL PANEL</p>
-
-<input id="token" type="password"
-placeholder="Admin Token">
-
-<button onclick="login()">LOGIN</button>
-
-<div id="dashboard" hidden>
+<div class="box">
+<h2>SASKE xD Approval Panel</h2>
+<input id="token" type="password" placeholder="Admin Token">
+<button onclick="loadRequests()">Login / Refresh</button>
 <h3>Approval Requests</h3>
-<div id="requests"></div>
-<button onclick="loadRequests()">REFRESH</button>
-</div>
+<div id="requests">Login to view requests.</div>
 </div>
 
 <script>
-let secret = "";
-
-async function login() {
-  secret = document.getElementById("token").value;
-
-  const r = await fetch("/admin/requests", {
-    headers: {
-      Authorization: "Bearer " + secret
-    }
-  });
-
-  if (!r.ok) {
-    alert("Invalid admin token");
-    return;
-  }
-
-  document.getElementById("dashboard").hidden = false;
-  loadRequests();
-}
+let adminToken = "";
 
 async function loadRequests() {
-  const r = await fetch("/admin/requests", {
-    headers: {
-      Authorization: "Bearer " + secret
+    adminToken = document.getElementById("token").value;
+    const container = document.getElementById("requests");
+
+    try {
+        const response = await fetch("/admin/requests", {
+            headers: { Authorization: "Bearer " + adminToken }
+        });
+
+        const data = await response.json();
+
+        if (!response.ok) {
+            container.textContent = data.error || "Login failed";
+            return;
+        }
+
+        container.replaceChildren();
+
+        if (!data.length) {
+            container.textContent = "No requests yet.";
+            return;
+        }
+
+        data.forEach(item => {
+            const card = document.createElement("div");
+            card.className = "item";
+
+            const id = document.createElement("p");
+            id.textContent = "Device ID: " + item.deviceId;
+
+            const status = document.createElement("p");
+            status.textContent = "Status: " + item.status;
+
+            card.append(id, status);
+
+            if (item.status === "pending") {
+                const yes = document.createElement("button");
+                yes.className = "approve";
+                yes.textContent = "Approve";
+                yes.onclick = () => updateRequest(item.deviceId, "approve");
+
+                const no = document.createElement("button");
+                no.className = "reject";
+                no.textContent = "Reject";
+                no.onclick = () => updateRequest(item.deviceId, "reject");
+
+                card.append(yes, no);
+            }
+
+            container.append(card);
+        });
+    } catch (error) {
+        container.textContent = "Server connection failed.";
     }
-  });
-
-  if (!r.ok) return;
-
-  const data = await r.json();
-  const area = document.getElementById("requests");
-
-  area.replaceChildren();
-
-  data.forEach(item => {
-    const card = document.createElement("div");
-    card.className = "card";
-
-    const title = document.createElement("b");
-    title.textContent = item.deviceId;
-
-    const status = document.createElement("p");
-    status.textContent = "Status: " + item.status;
-
-    card.append(title, status);
-
-    if (item.status === "pending") {
-      ["approve", "reject"].forEach(action => {
-        const btn = document.createElement("button");
-        btn.textContent = action.toUpperCase();
-        btn.className = action;
-        btn.onclick = () => updateRequest(
-          item.deviceId, action
-        );
-        card.append(btn);
-      });
-    }
-
-    area.append(card);
-  });
 }
 
 async function updateRequest(deviceId, action) {
-  const r = await fetch("/admin/" + action, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: "Bearer " + secret
-    },
-    body: JSON.stringify({deviceId})
-  });
+    const response = await fetch("/admin/" + action, {
+        method: "POST",
+        headers: {
+            "Content-Type": "application/json",
+            Authorization: "Bearer " + adminToken
+        },
+        body: JSON.stringify({ deviceId })
+    });
 
-  if (!r.ok) {
-    alert("Action failed");
-    return;
-  }
+    const data = await response.json();
 
-  loadRequests();
+    if (!response.ok) {
+        alert(data.error || "Action failed");
+        return;
+    }
+
+    alert("Request " + action + "d");
+    loadRequests();
 }
 </script>
 </body>
-</html>
-  `);
+</html>`);
 });
 
-// Submit request
-app.post("/request", (req, res) => {
-  const {deviceId} = req.body;
+// Submit a demo approval request
+app.post("/request", async (req, res) => {
+    try {
+        const { deviceId } = req.body;
 
-  if (
-    typeof deviceId !== "string" ||
-    !/^[a-zA-Z0-9_-]{1,100}$/.test(deviceId)
-  ) {
-    return res.status(400).json({
-      error: "Invalid device ID"
-    });
-  }
+        if (!validDeviceId(deviceId)) {
+            return res.status(400).json({ error: "Invalid device ID" });
+        }
 
-  if (!requests.has(deviceId)) {
-    requests.set(deviceId, {
-      deviceId,
-      status: "pending",
-      createdAt: new Date().toISOString()
-    });
-  }
+        const result = await pool.query(
+            `INSERT INTO approval_requests (device_id)
+             VALUES ($1)
+             ON CONFLICT (device_id) DO UPDATE
+             SET updated_at = NOW()
+             RETURNING device_id, status`,
+            [deviceId]
+        );
 
-  res.json({
-    admin: "SASKE xD",
-    status: requests.get(deviceId).status
-  });
+        res.json({
+            success: true,
+            deviceId: result.rows[0].device_id,
+            status: result.rows[0].status
+        });
+    } catch (error) {
+        console.error(error);
+        res.status(500).json({ error: "Database error" });
+    }
 });
 
 // Check request status
-app.get("/status/:deviceId", (req, res) => {
-  const item = requests.get(req.params.deviceId);
+app.get("/status/:deviceId", async (req, res) => {
+    try {
+        const { deviceId } = req.params;
 
-  if (!item) {
-    return res.status(404).json({
-      error: "Request not found"
-    });
-  }
+        if (!validDeviceId(deviceId)) {
+            return res.status(400).json({ error: "Invalid device ID" });
+        }
 
-  res.json({
-    status: item.status
-  });
+        const result = await pool.query(
+            "SELECT status FROM approval_requests WHERE device_id = $1",
+            [deviceId]
+        );
+
+        if (!result.rowCount) {
+            return res.status(404).json({ error: "Request not found" });
+        }
+
+        res.json({ status: result.rows[0].status });
+    } catch (error) {
+        console.error(error);
+        res.status(500).json({ error: "Database error" });
+    }
 });
 
-// Admin request list
-app.get("/admin/requests", adminOnly, (req, res) => {
-  res.json([...requests.values()]);
+// Admin: list requests
+app.get("/admin/requests", adminOnly, async (req, res) => {
+    try {
+        const result = await pool.query(
+            `SELECT device_id AS "deviceId",
+                    status,
+                    created_at AS "createdAt"
+             FROM approval_requests
+             ORDER BY created_at DESC`
+        );
+
+        res.json(result.rows);
+    } catch (error) {
+        console.error(error);
+        res.status(500).json({ error: "Database error" });
+    }
 });
 
-// Approve
-app.post("/admin/approve", adminOnly, (req, res) => {
-  const {deviceId} = req.body;
-  const item = requests.get(deviceId);
-
-  if (!item) {
-    return res.status(404).json({
-      error: "Request not found"
-    });
-  }
-
-  item.status = "approved";
-
-  res.json({
-    admin: "SASKE xD",
-    status: "approved"
-  });
+// Admin: approve
+app.post("/admin/approve", adminOnly, async (req, res) => {
+    updateStatus(req, res, "approved");
 });
 
-// Reject
-app.post("/admin/reject", adminOnly, (req, res) => {
-  const {deviceId} = req.body;
-  const item = requests.get(deviceId);
-
-  if (!item) {
-    return res.status(404).json({
-      error: "Request not found"
-    });
-  }
-
-  item.status = "rejected";
-
-  res.json({
-    admin: "SASKE xD",
-    status: "rejected"
-  });
+// Admin: reject
+app.post("/admin/reject", adminOnly, async (req, res) => {
+    updateStatus(req, res, "rejected");
 });
 
-app.listen(PORT, () => {
-  console.log("SASKE xD server running on " + PORT);
-});
+async function updateStatus(req, res, status) {
+    try {
+        const { deviceId } = req.body;
+
+        if (!validDeviceId(deviceId)) {
+            return res.status(400).json({ error: "Invalid device ID" });
+        }
+
+        const result = await pool.query(
+            `UPDATE approval_requests
+             SET status = $1, updated_at = NOW()
+             WHERE device_id = $2
+             RETURNING device_id, status`,
+            [status, deviceId]
+        );
+
+        if (!result.rowCount) {
+            return res.status(404).json({ error: "Request not found" });
+        }
+
+        res.json({
+            success: true,
+            deviceId: result.rows[0].device_id,
+            status: result.rows[0].status
+        });
+    } catch (error) {
+        console.error(error);
+        res.status(500).json({ error: "Database error" });
+    }
+}
+
+// Start server after database setup
+async function startServer() {
+    try {
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS approval_requests (
+                device_id TEXT PRIMARY KEY,
+                status TEXT NOT NULL DEFAULT 'pending'
+                    CHECK (status IN ('pending', 'approved', 'rejected')),
+                created_at TIMESTAMPTZ DEFAULT NOW(),
+                updated_at TIMESTAMPTZ DEFAULT NOW()
+            )
+        `);
+
+        const port = process.env.PORT || 3000;
+
+        app.listen(port, () => {
+            console.log("SASKE xD Approval Server Online");
+            console.log("Port:", port);
+        });
+    } catch (error) {
+        console.error("Startup failed:", error);
+        process.exit(1);
+    }
+}
+
+startServer();
