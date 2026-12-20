@@ -1,3 +1,4 @@
+
 import express from "express";
 import pg from "pg";
 
@@ -5,7 +6,6 @@ const { Pool } = pg;
 const app = express();
 
 app.use(express.json({ limit: "10kb" }));
-app.use(express.static("public"));
 
 const PORT = process.env.PORT || 3000;
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN;
@@ -15,281 +15,348 @@ const pool = new Pool({
   ssl: { rejectUnauthorized: false }
 });
 
-// Admin authentication
-function adminAuth(req, res, next) {
-  const token = req.headers.authorization?.replace(/^Bearer\s+/i, "");
+const PLANS = {
+  trial: 3,
+  monthly: 30,
+  quarterly: 90,
+  halfyear: 180,
+  yearly: 365
+};
 
-  if (!ADMIN_TOKEN || token !== ADMIN_TOKEN) {
-    return res.status(401).json({
-      success: false,
-      message: "Unauthorized"
-    });
-  }
-
-  next();
-}
-
-// Validate device ID
 function validDeviceId(id) {
   return typeof id === "string" &&
     /^[a-zA-Z0-9_-]{1,100}$/.test(id);
 }
 
-// Home
+function adminAuth(req, res, next) {
+  const token = req.headers.authorization || "";
+  if (!ADMIN_TOKEN || token !== `Bearer ${ADMIN_TOKEN}`) {
+    return res.status(401).json({ error: "Unauthorized" });
+  }
+  next();
+}
+
 app.get("/", (req, res) => {
-  res.json({
-    name: "SASKE Approval Server",
-    status: "Online"
-  });
+  res.json({ name: "SASKE Approval Server", status: "Online" });
 });
 
-// Create database table
+// APK approval text endpoint
+app.get("/aproval.txt", async (req, res) => {
+  try {
+    const result = await pool.query(`
+      SELECT device_id, plan, starts_at
+      FROM approval_requests
+      WHERE status = 'approved'
+        AND plan IS NOT NULL
+        AND starts_at IS NOT NULL
+      ORDER BY created_at ASC
+    `);
+
+    const lines = result.rows.map(row => {
+      const date = new Date(row.starts_at)
+        .toISOString()
+        .slice(0, 10);
+
+      return `${row.device_id} ${row.plan} ${date}`;
+    });
+
+    res.type("text/plain").send(lines.join("\n"));
+  } catch (err) {
+    console.error("Approval file error:", err);
+    res.status(500).type("text/plain").send("Server error");
+  }
+});
+
+// Create / update database safely
 async function initializeDatabase() {
   await pool.query(`
     CREATE TABLE IF NOT EXISTS approval_requests (
       device_id TEXT PRIMARY KEY,
       status TEXT NOT NULL DEFAULT 'pending'
         CHECK (status IN ('pending', 'approved', 'rejected')),
+      plan TEXT,
+      starts_at TIMESTAMPTZ,
       created_at TIMESTAMPTZ DEFAULT NOW(),
       updated_at TIMESTAMPTZ DEFAULT NOW()
     )
   `);
+
+  await pool.query(`
+    ALTER TABLE approval_requests
+    ADD COLUMN IF NOT EXISTS plan TEXT
+  `);
+
+  await pool.query(`
+    ALTER TABLE approval_requests
+    ADD COLUMN IF NOT EXISTS starts_at TIMESTAMPTZ
+  `);
 }
 
-// Submit approval request
+// Device request
 app.post("/request", async (req, res) => {
   try {
     const { deviceId } = req.body;
 
     if (!validDeviceId(deviceId)) {
-      return res.status(400).json({
-        success: false,
-        message: "Invalid device ID"
-      });
+      return res.status(400).json({ error: "Invalid device ID" });
     }
 
-    await pool.query(
-      `INSERT INTO approval_requests (device_id)
-       VALUES ($1)
-       ON CONFLICT (device_id) DO NOTHING`,
-      [deviceId]
-    );
+    await pool.query(`
+      INSERT INTO approval_requests (device_id)
+      VALUES ($1)
+      ON CONFLICT (device_id) DO NOTHING
+    `, [deviceId]);
 
     const result = await pool.query(
-      `SELECT * FROM approval_requests WHERE device_id = $1`,
+      "SELECT * FROM approval_requests WHERE device_id = $1",
       [deviceId]
     );
 
-    res.json({
-      success: true,
-      request: result.rows[0]
-    });
-  } catch (error) {
-    console.error(error);
-    res.status(500).json({ success: false, message: "Server error" });
+    res.json({ success: true, request: result.rows[0] });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Server error" });
   }
 });
 
-// Check approval status
+// Device status
 app.get("/status/:deviceId", async (req, res) => {
   try {
-    const { deviceId } = req.params;
-
-    if (!validDeviceId(deviceId)) {
-      return res.status(400).json({ message: "Invalid device ID" });
-    }
-
     const result = await pool.query(
-      `SELECT device_id, status, created_at, updated_at
-       FROM approval_requests WHERE device_id = $1`,
-      [deviceId]
+      "SELECT device_id, status, plan, starts_at FROM approval_requests WHERE device_id = $1",
+      [req.params.deviceId]
     );
 
-    if (!result.rowCount) {
-      return res.status(404).json({
-        success: false,
-        status: "not_found"
-      });
+    if (!result.rows.length) {
+      return res.status(404).json({ status: "not_found" });
     }
 
-    res.json({
-      success: true,
-      ...result.rows[0]
-    });
-  } catch (error) {
-    console.error(error);
-    res.status(500).json({ message: "Server error" });
+    res.json({ success: true, request: result.rows[0] });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Server error" });
   }
 });
 
-// Admin: view all requests
+// Admin request list
 app.get("/admin/requests", adminAuth, async (req, res) => {
   try {
-    const result = await pool.query(
-      `SELECT * FROM approval_requests
-       ORDER BY created_at DESC`
-    );
+    const result = await pool.query(`
+      SELECT device_id, status, plan, starts_at, created_at
+      FROM approval_requests
+      ORDER BY created_at DESC
+    `);
 
     res.json({ success: true, requests: result.rows });
-  } catch (error) {
-    console.error(error);
-    res.status(500).json({ message: "Server error" });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Server error" });
   }
 });
 
-// Admin: approve device
+// Approve device with plan and activation date
 app.post("/admin/approve", adminAuth, async (req, res) => {
-  await updateStatus(req, res, "approved");
+  try {
+    const { deviceId, plan, startDate } = req.body;
+
+    if (!validDeviceId(deviceId)) {
+      return res.status(400).json({ error: "Invalid device ID" });
+    }
+
+    if (!Object.prototype.hasOwnProperty.call(PLANS, plan)) {
+      return res.status(400).json({ error: "Invalid plan" });
+    }
+
+    if (
+      typeof startDate !== "string" ||
+      !/^\d{4}-\d{2}-\d{2}$/.test(startDate)
+    ) {
+      return res.status(400).json({ error: "Invalid start date" });
+    }
+
+    const date = new Date(`${startDate}T00:00:00.000Z`);
+
+    if (
+      Number.isNaN(date.getTime()) ||
+      date.toISOString().slice(0, 10) !== startDate
+    ) {
+      return res.status(400).json({ error: "Invalid calendar date" });
+    }
+
+    const result = await pool.query(`
+      UPDATE approval_requests
+      SET status = 'approved',
+          plan = $2,
+          starts_at = $3,
+          updated_at = NOW()
+      WHERE device_id = $1
+      RETURNING *
+    `, [deviceId, plan, date.toISOString()]);
+
+    if (!result.rows.length) {
+      return res.status(404).json({ error: "Device not found" });
+    }
+
+    res.json({ success: true, request: result.rows[0] });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Server error" });
+  }
 });
 
-// Admin: reject device
+// Reject device
 app.post("/admin/reject", adminAuth, async (req, res) => {
-  await updateStatus(req, res, "rejected");
-});
-
-async function updateStatus(req, res, status) {
   try {
     const { deviceId } = req.body;
 
     if (!validDeviceId(deviceId)) {
-      return res.status(400).json({ message: "Invalid device ID" });
+      return res.status(400).json({ error: "Invalid device ID" });
     }
 
-    const result = await pool.query(
-      `UPDATE approval_requests
-       SET status = $1, updated_at = NOW()
-       WHERE device_id = $2
-       RETURNING *`,
-      [status, deviceId]
-    );
+    const result = await pool.query(`
+      UPDATE approval_requests
+      SET status = 'rejected',
+          updated_at = NOW()
+      WHERE device_id = $1
+      RETURNING *
+    `, [deviceId]);
 
-    if (!result.rowCount) {
-      return res.status(404).json({ message: "Device not found" });
+    if (!result.rows.length) {
+      return res.status(404).json({ error: "Device not found" });
     }
 
-    res.json({
-      success: true,
-      request: result.rows[0]
-    });
-  } catch (error) {
-    console.error(error);
-    res.status(500).json({ message: "Server error" });
+    res.json({ success: true, request: result.rows[0] });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Server error" });
   }
-}
+});
 
-// Start only after database is ready
-initializeDatabase()
-  .then(() => {
-    app.listen(PORT, () => {
-      console.log(`SASKE Approval Server running on ${PORT}`);
-    });
-  })
-  .catch(error => {
-    console.error("Database initialization failed:", error);
-    process.exit(1);
-  });
-
+// Admin panel
 app.get("/admin", (req, res) => {
-  res.type("html").send(`
-<!DOCTYPE html>
+  res.type("html").send(`<!DOCTYPE html>
 <html>
 <head>
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>SASKE Admin Panel</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SASKE Admin</title>
 <style>
-body{background:#080d18;color:white;font-family:Arial;padding:20px}
-.box{max-width:600px;margin:auto;background:#111c30;padding:20px;border-radius:15px}
-h1{color:#00d9ff}
-input,button{padding:12px;margin:6px 0;border:0;border-radius:7px}
-input{width:95%;background:#26344b;color:white}
-button{background:#00bfe8;color:#001018;font-weight:bold;cursor:pointer}
-.item{background:#1b2940;padding:13px;margin:12px 0;border-radius:9px;overflow-wrap:anywhere}
-.reject{background:#ff5353;color:white}
+body{background:#10131c;color:#fff;font-family:Arial;padding:16px}
+h2{color:#35d9ff}
+input,select,button{padding:11px;margin:5px 0;border-radius:7px;border:0}
+input,select{background:#252b3a;color:white;width:100%;box-sizing:border-box}
+button{background:#13b9df;color:#00131b;font-weight:bold}
+.card{background:#1b2230;padding:13px;margin:12px 0;border-radius:10px;overflow-wrap:anywhere}
+.reject{background:#e45a69;color:white}
+small{color:#aab6c8}
 </style>
 </head>
 <body>
-<div class="box">
-<h1>SASKE ADMIN</h1>
-<p>Approval Management Panel</p>
-
+<h2>SASKE APPROVAL PANEL</h2>
 <input id="token" type="password" placeholder="Admin Token">
 <button onclick="loadRequests()">Login / Refresh</button>
-<p id="message"></p>
+<div id="message"></div>
 <div id="requests"></div>
-</div>
-
 <script>
-const tokenInput = document.getElementById("token");
-const requests = document.getElementById("requests");
-const message = document.getElementById("message");
+const plans = {
+  trial:"Trial - 3 Days",
+  monthly:"Monthly - 30 Days",
+  quarterly:"Quarterly - 90 Days",
+  halfyear:"Half Year - 180 Days",
+  yearly:"1 Year - 365 Days"
+};
 
-async function api(path, options={}) {
-  return fetch(path, {
-    ...options,
-    headers:{
-      "Content-Type":"application/json",
-      "Authorization":"Bearer "+tokenInput.value,
-      ...(options.headers || {})
-    }
+function auth() {
+  return { "Authorization":"Bearer "+document.getElementById("token").value };
+}
+
+function esc(value) {
+  return String(value ?? "").replace(/[&<>"']/g, c => ({
+    "&":"&amp;", "<":"&lt;", ">":"&gt;",
+    '"':"&quot;", "'":"&#39;"
+  }[c]));
+}
+
+async function loadRequests() {
+  const box = document.getElementById("requests");
+  const msg = document.getElementById("message");
+
+  try {
+    const response = await fetch("/admin/requests", {headers:auth()});
+    const data = await response.json();
+
+    if (!response.ok) throw new Error(data.error || "Login failed");
+
+    msg.textContent = "Loaded successfully";
+
+    box.innerHTML = data.requests.map(r => {
+      const id = esc(r.device_id);
+      const options = Object.entries(plans).map(([key,label]) =>
+        '<option value="'+key+'" '+(r.plan===key?'selected':'')+'>'+label+'</option>'
+      ).join("");
+
+      const today = new Date().toISOString().slice(0,10);
+      const currentDate = r.starts_at
+        ? new Date(r.starts_at).toISOString().slice(0,10)
+        : today;
+
+      return '<div class="card">'+
+        '<b>Device ID:</b><br>'+id+
+        '<p>Status: '+esc(r.status)+'</p>'+
+        '<label>Plan</label><select id="plan_'+id+'">'+options+'</select>'+
+        '<label>Activation Date (UTC)</label>'+
+        '<input type="date" id="date_'+id+'" value="'+currentDate+'">'+
+        '<button onclick="approve(\\''+id+'\\')">Approve</button>'+
+        '<button class="reject" onclick="rejectDevice(\\''+id+'\\')">Reject</button>'+
+        '</div>';
+    }).join("") || "No device requests";
+  } catch (e) {
+    msg.textContent = e.message;
+    box.innerHTML = "";
+  }
+}
+
+async function approve(deviceId) {
+  const plan = document.getElementById("plan_"+deviceId).value;
+  const startDate = document.getElementById("date_"+deviceId).value;
+
+  const response = await fetch("/admin/approve", {
+    method:"POST",
+    headers:{...auth(),"Content-Type":"application/json"},
+    body:JSON.stringify({deviceId,plan,startDate})
   });
+
+  const data = await response.json();
+  document.getElementById("message").textContent =
+    response.ok ? "Device approved" : (data.error || "Approval failed");
+
+  if (response.ok) loadRequests();
 }
 
-async function loadRequests(){
-  message.textContent="Loading...";
-  try {
-    const r=await api("/admin/requests");
-    const data=await r.json();
-    if(!r.ok) throw new Error(data.message || "Login failed");
+async function rejectDevice(deviceId) {
+  const response = await fetch("/admin/reject", {
+    method:"POST",
+    headers:{...auth(),"Content-Type":"application/json"},
+    body:JSON.stringify({deviceId})
+  });
 
-    requests.replaceChildren();
+  const data = await response.json();
+  document.getElementById("message").textContent =
+    response.ok ? "Device rejected" : (data.error || "Reject failed");
 
-    data.requests.forEach(item=>{
-      const card=document.createElement("div");
-      card.className="item";
-
-      const info=document.createElement("p");
-      info.textContent="Device: "+item.device_id+
-        " | Status: "+item.status;
-      card.appendChild(info);
-
-      if(item.status==="pending"){
-        const approve=document.createElement("button");
-        approve.textContent="APPROVE";
-        approve.onclick=()=>changeStatus(item.device_id,"approve");
-
-        const reject=document.createElement("button");
-        reject.textContent="REJECT";
-        reject.className="reject";
-        reject.onclick=()=>changeStatus(item.device_id,"reject");
-
-        card.append(approve,reject);
-      }
-
-      requests.appendChild(card);
-    });
-
-    message.textContent="Requests loaded: "+data.requests.length;
-  } catch(e){
-    message.textContent=e.message;
-  }
-}
-
-async function changeStatus(deviceId, action){
-  try {
-    const r=await api("/admin/"+action,{
-      method:"POST",
-      body:JSON.stringify({deviceId})
-    });
-    const data=await r.json();
-    if(!r.ok) throw new Error(data.message || "Action failed");
-    message.textContent=deviceId+" "+action+"d successfully";
-    await loadRequests();
-  } catch(e){
-    message.textContent=e.message;
-  }
+  if (response.ok) loadRequests();
 }
 </script>
 </body>
-</html>
-  `);
+</html>`);
 });
+
+initializeDatabase()
+  .then(() => {
+    app.listen(PORT, () => {
+      console.log("SASKE Approval Server running on port " + PORT);
+    });
+  })
+  .catch(err => {
+    console.error("Database initialization failed:", err);
+    process.exit(1);
+  });
